@@ -428,7 +428,20 @@ impl FbDevice {
         // An origin that would push the image off the screen is clamped back.
         let ox = ox.min((full - row_bytes.min(full)) / bypp);
         assert!(row_bytes <= full, "present_raw: row wider than the screen");
-        for (row, chunk) in src.chunks_exact(row_bytes).enumerate().take(self.height.saturating_sub(oy)) {
+        let rows = (src.len() / row_bytes).min(self.height.saturating_sub(oy));
+        if let Some(damage) = take_present_damage() {
+            // Only what changed since the last present: the rest of the
+            // screen already holds it.
+            damage_spans(damage.rects(), row_bytes / bypp, rows, |row, x, w| {
+                let (from, len) = (row * row_bytes + x * bypp, w * bypp);
+                let chunk = &src[from..from + len];
+                let dst = unsafe { self.map.add((oy + row) * self.pitch + (ox + x) * bypp) } as *mut u8;
+                // SAFETY: as below; damage_spans keeps the span inside the image row.
+                unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, len) };
+            });
+            return;
+        }
+        for (row, chunk) in src.chunks_exact(row_bytes).enumerate().take(rows) {
             let dst = unsafe { self.map.add((oy + row) * self.pitch + ox * bypp) } as *mut u8;
             // SAFETY: rows are within the mapping (map_len >= height*pitch),
             // and src has at least row_bytes left per chunk_exact row.
@@ -456,6 +469,65 @@ pub fn set_present_origin(x: u32, y: u32) {
     PRESENT_ORIGIN.store(u64::from(x) << 32 | u64::from(y), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Rectangles `(x, y, w, h)` in image pixels: what changed since the last present.
+#[derive(Clone, Copy, Debug)]
+pub struct PresentDamage {
+    rects: [(u32, u32, u32, u32); PresentDamage::MAX],
+    n: usize,
+}
+
+impl PresentDamage {
+    /// More than this many are folded into the last one's bounding box.
+    pub const MAX: usize = 32;
+
+    pub fn rects(&self) -> &[(u32, u32, u32, u32)] {
+        &self.rects[..self.n]
+    }
+}
+
+/// Each damaged row span `(row, x, w)` of a `width` x `rows` image, in pixels, each
+/// rectangle clipped to the image (and skipped when outside it).
+fn damage_spans(rects: &[(u32, u32, u32, u32)], width: usize, rows: usize, mut span: impl FnMut(usize, usize, usize)) {
+    for &(x, y, w, h) in rects {
+        let (x, y) = (x as usize, y as usize);
+        if x >= width || y >= rows {
+            continue;
+        }
+        let (w, h) = ((w as usize).min(width - x), (h as usize).min(rows - y));
+        for row in y..y + h {
+            span(row, x, w);
+        }
+    }
+}
+
+static PRESENT_DAMAGE: std::sync::Mutex<Option<PresentDamage>> = std::sync::Mutex::new(None);
+
+/// Limit the **next** `present_raw` to these rectangles (image pixels, before
+/// the present origin). A compositor that tracks damage sets it right before
+/// presenting; nothing set means the whole image. Consumed by that present.
+pub fn set_present_damage(rects: impl IntoIterator<Item = (u32, u32, u32, u32)>) {
+    let mut d = PresentDamage { rects: [(0, 0, 0, 0); PresentDamage::MAX], n: 0 };
+    for r in rects {
+        if r.2 == 0 || r.3 == 0 {
+            continue;
+        }
+        if d.n < PresentDamage::MAX {
+            d.rects[d.n] = r;
+            d.n += 1;
+        } else {
+            let l = &mut d.rects[PresentDamage::MAX - 1];
+            let (x0, y0) = (l.0.min(r.0), l.1.min(r.1));
+            let (x1, y1) = (l.0.saturating_add(l.2).max(r.0.saturating_add(r.2)), l.1.saturating_add(l.3).max(r.1.saturating_add(r.3)));
+            *l = (x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+    *PRESENT_DAMAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d);
+}
+
+fn take_present_damage() -> Option<PresentDamage> {
+    PRESENT_DAMAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
 fn present_origin() -> (usize, usize) {
     let v = PRESENT_ORIGIN.load(std::sync::atomic::Ordering::Relaxed);
     ((v >> 32) as usize, (v & 0xffff_ffff) as usize)
@@ -467,5 +539,38 @@ impl Drop for FbDevice {
         // to fbcon, slice S6 — the kernel clears and redraws the banner).
         unsafe { libc::munmap(self.map as *mut libc::c_void, self.map_len) };
         // `dev: File` closes itself after this.
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+
+    fn spans(rects: &[(u32, u32, u32, u32)], w: usize, h: usize) -> Vec<(usize, usize, usize)> {
+        let mut v = Vec::new();
+        damage_spans(rects, w, h, |r, x, n| v.push((r, x, n)));
+        v
+    }
+
+    #[test]
+    fn spans_are_clipped_to_the_image() {
+        assert_eq!(spans(&[(1, 1, 2, 2)], 10, 10), [(1, 1, 2), (2, 1, 2)]);
+        // past the right and bottom edges: clipped
+        assert_eq!(spans(&[(8, 9, 5, 5)], 10, 10), [(9, 8, 2)]);
+        // wholly outside: nothing
+        assert!(spans(&[(10, 0, 1, 1), (0, 10, 1, 1)], 10, 10).is_empty());
+    }
+
+    #[test]
+    fn damage_is_taken_once_and_folds_past_max() {
+        set_present_damage((0..40u32).map(|i| (i, 0, 1, 1)));
+        let d = take_present_damage().unwrap();
+        assert_eq!(d.rects().len(), PresentDamage::MAX);
+        // the last slot is the bounding box of everything that did not fit
+        assert_eq!(d.rects()[PresentDamage::MAX - 1], (31, 0, 9, 1));
+        assert!(take_present_damage().is_none());
+        // empty rectangles are dropped; huge ones do not overflow
+        set_present_damage([(0, 0, 0, 5), (u32::MAX - 1, 0, 9, 9)]);
+        assert_eq!(take_present_damage().unwrap().rects(), [(u32::MAX - 1, 0, 9, 9)]);
     }
 }

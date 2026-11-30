@@ -995,8 +995,26 @@ fn execute(cmd: Cmd) {
             assert_eq!(size.depth_or_array_layers, 1);
             let bpt = bpt as usize;
             let count = size.width as usize * bpt;
-            // stage through a temporary so a copy within one texture (or
-            // overlapping regions) behaves like a memmove
+            let src_at = |y: usize| ((src_origin.y as usize + y) * src_width as usize + src_origin.x as usize) * bpt;
+            let dst_at = |y: usize| ((dst_origin.y as usize + y) * dst_width as usize + dst_origin.x as usize) * bpt;
+            // Two textures: straight row copies, no temporary. (A compositor's
+            // every opaque draw is one of these: a client buffer onto the output.)
+            if !Arc::ptr_eq(&src_store, &dst_store) {
+                match (&*src_store, &*dst_store) {
+                    (TexStore::Color(sc), TexStore::Color(dc)) => {
+                        let s = sc.lock().unwrap();
+                        let mut d = dc.lock().unwrap();
+                        for y in 0..size.height as usize {
+                            let (so, doff) = (src_at(y), dst_at(y));
+                            d[doff..doff + count].copy_from_slice(&s[so..so + count]);
+                        }
+                    }
+                    _ => panic!("depth texture copies unused"),
+                }
+                return;
+            }
+            // One texture: stage through a temporary so overlapping regions
+            // behave like a memmove.
             let mut tmp = vec![0u8; count * size.height as usize];
             match &*src_store {
                 TexStore::Color(c) => {
