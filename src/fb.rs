@@ -422,10 +422,14 @@ impl FbDevice {
     /// top-left corner (rio on the live half of a half-dead panel); each
     /// row is still one contiguous copy — the WC contract.
     pub fn present_raw(&self, src: &[u8], row_bytes: usize) {
-        let full = self.width * (self.format.bits_per_pixel / 8) as usize;
+        let bypp = (self.format.bits_per_pixel / 8) as usize;
+        let full = self.width * bypp;
+        let (ox, oy) = present_origin();
+        // An origin that would push the image off the screen is clamped back.
+        let ox = ox.min((full - row_bytes.min(full)) / bypp);
         assert!(row_bytes <= full, "present_raw: row wider than the screen");
-        for (row, chunk) in src.chunks_exact(row_bytes).enumerate().take(self.height) {
-            let dst = unsafe { self.map.add(row * self.pitch) } as *mut u8;
+        for (row, chunk) in src.chunks_exact(row_bytes).enumerate().take(self.height.saturating_sub(oy)) {
+            let dst = unsafe { self.map.add((oy + row) * self.pitch + ox * bypp) } as *mut u8;
             // SAFETY: rows are within the mapping (map_len >= height*pitch),
             // and src has at least row_bytes left per chunk_exact row.
             unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, row_bytes) };
@@ -440,6 +444,21 @@ impl FbDevice {
     fn pack32(&self, rgb: u32) -> u32 {
         self.format.pack(rgb)
     }
+}
+
+/// Where `present_raw` puts the image's top-left corner, in screen pixels
+/// (default `(0, 0)`). Process-wide, like the one framebuffer: a compositor
+/// that owns only a region of the screen (Akuma's `AKUMA_FBIO_SET_REGION`)
+/// presents its output there.
+static PRESENT_ORIGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_present_origin(x: u32, y: u32) {
+    PRESENT_ORIGIN.store(u64::from(x) << 32 | u64::from(y), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn present_origin() -> (usize, usize) {
+    let v = PRESENT_ORIGIN.load(std::sync::atomic::Ordering::Relaxed);
+    ((v >> 32) as usize, (v & 0xffff_ffff) as usize)
 }
 
 impl Drop for FbDevice {
